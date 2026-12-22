@@ -1,0 +1,11 @@
+{
+  "id": "i5-santa-nella-to-tejon-pass",
+  "name": "I-5 Central Valley & Grapevine: Santa Nella / CA-152 to Tejon Pass (Lebec)",
+  "state": "CA",
+  "highway_ref": "I 5",
+  "start": {"name": "Santa Nella, CA (I-5 / CA-152)", "lat": 37.1025, "lon": -121.0170},
+  "end": {"name": "Lebec, CA (Tejon Pass)", "lat": 34.8420, "lon": -118.8650},
+  "bbox": {"min_lat": 34.62, "min_lon": -121.35, "max_lat": 37.30, "max_lon": -118.50},
+  "polygon_buffer_deg": 0.20,
+  "notes": "Corridor polygon = 0.20 deg (~22 km) buffer around the OSM I-5 centerline inside bbox. Small enough to build Valhalla tiles and a POI store in a few minutes on a laptop; long and rural enough to contain highway exits, service clusters, rest areas and the Grapevine mountain pass."
+}

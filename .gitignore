@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Prepared corridor data (reproducible via scripts/, kept outside version control)
+/data/prepared/
+/data/cache/
+
+# Benchmark outputs
+/docs/results/
+
+# Freecode cloud workspace marker
+.freecode-source-ready
