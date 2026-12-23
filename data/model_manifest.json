@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "models_dir": "~/.cache/roadtrip/models",
+  "bin_dir": "~/.cache/roadtrip/bin",
+  "runtime_default": "llama-server",
+  "runtime_fallback": "llama-cpp-python",
+  "models": [
+    {
+      "id": "qwen2.5-0.5b-instruct-q4_k_m",
+      "display_name": "Qwen2.5-0.5B-Instruct (Q4_K_M)",
+      "role": "ungated_default",
+      "license": "Apache-2.0",
+      "gated": false,
+      "status": "to_download",
+      "hf_repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+      "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "approx_size_mb": 400,
+      "prompt_mode": "chat",
+      "no_think": false,
+      "max_tokens": 80,
+      "notes": "Primary ungated 0.5B candidate; llama-server chat template."
+    },
+    {
+      "id": "qwen3-0.6b-q4_k_m",
+      "display_name": "Qwen3-0.6B (Q4_K_M, /no_think)",
+      "role": "ungated_compare",
+      "license": "Apache-2.0",
+      "gated": false,
+      "status": "to_download",
+      "hf_repo": "unsloth/Qwen3-0.6B-GGUF",
+      "file": "Qwen3-0.6B-Q4_K_M.gguf",
+      "approx_size_mb": 500,
+      "prompt_mode": "chat",
+      "no_think": true,
+      "max_tokens": 80,
+      "notes": "Compare against 0.5B only in non-thinking mode."
+    },
+    {
+      "id": "functiongemma-270m-q4_k_m",
+      "display_name": "FunctionGemma 270M IT (Q4_K_M)",
+      "role": "latency_floor_gated",
+      "license": "Gemma Terms of Use",
+      "gated": true,
+      "status": "queued_gated",
+      "hf_repo": "google/functiongemma-270m-it (verify GGUF repo after license acceptance)",
+      "file": "functiongemma-270m-it-q4_k_m.gguf",
+      "approx_size_mb": 300,
+      "prompt_mode": "functiongemma",
+      "no_think": false,
+      "max_tokens": 80,
+      "notes": "Queued until user accepts license on Hugging Face. Use build_functiongemma_prompt."
+    }
+  ]
+}
