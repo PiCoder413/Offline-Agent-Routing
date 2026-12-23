@@ -1,0 +1,139 @@
+[
+  {
+    "id": "gas_ahead_20m",
+    "text": "Find a gas station about 20 minutes ahead without backtracking.",
+    "origin_frac": 0.15,
+    "depart": "08:00",
+    "expect": { "op": "find_stop", "category": "fuel", "ok": true }
+  },
+  {
+    "id": "food_max_5m_detour",
+    "text": "Find somewhere to eat, no more than 5 minutes off the highway.",
+    "origin_frac": 0.20,
+    "depart": "12:00",
+    "expect": { "op": "find_stop", "category": "food", "ok": true }
+  },
+  {
+    "id": "restroom_ahead",
+    "text": "We need a restroom in the next 30 minutes without backtracking.",
+    "origin_frac": 0.30,
+    "depart": "09:30",
+    "expect": { "op": "find_stop", "category": "restroom", "ok": true }
+  },
+  {
+    "id": "staffed_rest_area",
+    "text": "It's getting dark, find a staffed rest area ahead.",
+    "origin_frac": 0.35,
+    "depart": "18:00",
+    "expect": { "op": "find_stop", "category": "rest_area", "ok": true }
+  },
+  {
+    "id": "vegetarian_with_restroom",
+    "text": "Find a vegetarian restaurant with restrooms within 5 minutes off the highway.",
+    "origin_frac": 0.25,
+    "depart": "12:30",
+    "expect": { "op": "find_stop", "category": "food", "ok": true }
+  },
+  {
+    "id": "food_cluster",
+    "text": "Find somewhere with multiple nearby food options in case one is closed.",
+    "origin_frac": 0.18,
+    "depart": "12:00",
+    "expect": { "op": "find_stop", "category": "food", "ok": true }
+  },
+  {
+    "id": "cafe_ahead_30m",
+    "text": "Find a coffee shop in the next 30 minutes without backtracking.",
+    "origin_frac": 0.30,
+    "depart": "07:30",
+    "expect": { "op": "find_stop", "category": "cafe", "ok": true }
+  },
+  {
+    "id": "ev_charging_ahead",
+    "text": "Find an EV charging station without backtracking.",
+    "origin_frac": 0.20,
+    "depart": "10:00",
+    "expect": { "op": "find_stop", "category": "charging", "ok": true }
+  },
+  {
+    "id": "sequence_eat_then_gas",
+    "text": "Let's eat first and get gas afterward.",
+    "origin_frac": 0.18,
+    "depart": "11:30",
+    "expect": { "op": "find_sequence", "ok": true }
+  },
+  {
+    "id": "sequence_gas_first_then_eat",
+    "text": "Get gas first then find somewhere to eat.",
+    "origin_frac": 0.15,
+    "depart": "11:00",
+    "expect": { "op": "find_sequence", "ok": true }
+  },
+  {
+    "id": "replace_stop_with_gas",
+    "text": "Replace our next stop with a gas station.",
+    "origin_frac": 0.20,
+    "depart": "12:00",
+    "setup": ["Find somewhere to eat within 5 minutes off the highway."],
+    "expect": { "op": "replace_stop", "category": "fuel", "ok": true }
+  },
+  {
+    "id": "replace_stop_convenient",
+    "text": "Replace our next stop with something more convenient.",
+    "origin_frac": 0.20,
+    "depart": "12:00",
+    "setup": ["Find a gas station without backtracking."],
+    "expect": { "op": "replace_stop", "ok": true }
+  },
+  {
+    "id": "remove_stop",
+    "text": "Remove our next stop.",
+    "origin_frac": 0.20,
+    "depart": "10:00",
+    "setup": ["Find a gas station without backtracking."],
+    "expect": { "op": "remove_stop", "ok": true }
+  },
+  {
+    "id": "reorder_eat_before_gas",
+    "text": "Reorder the stops so we eat first then get gas.",
+    "origin_frac": 0.15,
+    "depart": "11:00",
+    "setup": ["Find a gas station about 20 minutes ahead.", "Find somewhere to eat."],
+    "expect": { "op": "reorder_stops", "ok": true }
+  },
+  {
+    "id": "deadline_feasible",
+    "text": "Find a gas station before 2 pm without backtracking.",
+    "origin_frac": 0.10,
+    "depart": "08:00",
+    "expect": { "op": "find_stop", "category": "fuel", "ok": true }
+  },
+  {
+    "id": "deadline_infeasible",
+    "text": "Find a gas station before 10 am without backtracking.",
+    "origin_frac": 0.05,
+    "depart": "08:00",
+    "expect": { "op": "find_stop", "category": "fuel", "ok": false }
+  },
+  {
+    "id": "ambiguous_clarify",
+    "text": "We should probably take a break sometime soon.",
+    "origin_frac": 0.25,
+    "depart": "09:00",
+    "expect": { "op": "clarify", "ok": false }
+  },
+  {
+    "id": "pref_stop_every_2h",
+    "text": "Remember that we prefer stopping every two hours.",
+    "origin_frac": 0.10,
+    "depart": "08:00",
+    "expect": { "op": "set_preference", "ok": true }
+  },
+  {
+    "id": "food_tight_detour_half_min",
+    "text": "Find somewhere to eat within 0.5 minutes off the highway.",
+    "origin_frac": 0.20,
+    "depart": "12:00",
+    "expect": { "op": "find_stop", "category": "food", "ok": false }
+  }
+]

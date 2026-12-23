@@ -131,6 +131,28 @@ class PoiStore:
         ).fetchall()
         return {r["category"]: r["n"] for r in rows}
 
+    def cluster_counts_many(
+        self,
+        exit_osm_ids: Sequence[int],
+        categories: Sequence[str],
+    ) -> dict[int, dict[str, int]]:
+        """Batch form of ``cluster_counts`` for a set of exits (one SQL query)."""
+        ids = list(dict.fromkeys(int(e) for e in exit_osm_ids if e is not None))
+        if not ids or not categories:
+            return {}
+        id_q = ",".join("?" * len(ids))
+        cat_q = ",".join("?" * len(categories))
+        rows = self.conn.execute(
+            f"SELECT exit_osm_id, category, COUNT(*) AS n FROM pois "
+            f"WHERE exit_osm_id IN ({id_q}) AND category IN ({cat_q}) "
+            f"GROUP BY exit_osm_id, category",
+            (*ids, *categories),
+        ).fetchall()
+        out: dict[int, dict[str, int]] = {}
+        for r in rows:
+            out.setdefault(r["exit_osm_id"], {})[r["category"]] = r["n"]
+        return out
+
     # -- exits -----------------------------------------------------------
     def exits_near(self, bbox: BBox) -> list[dict]:
         min_lat, min_lon, max_lat, max_lon = bbox
@@ -149,6 +171,14 @@ class PoiStore:
                 best, best_d = ex, d
         return best
 
+    def exit_has_restroom(self, exit_osm_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM pois WHERE exit_osm_id = ? AND "
+            "(category IN ('restroom','rest_area') OR restroom = 1)",
+            (exit_osm_id,),
+        ).fetchone()
+        return row[0] > 0
+
     def stats(self) -> dict:
         out: dict = {}
         out["pois"] = self.conn.execute("SELECT COUNT(*) FROM pois").fetchone()[0]
@@ -161,7 +191,10 @@ class PoiStore:
             "SELECT COUNT(*) FROM pois WHERE opening_hours IS NOT NULL AND opening_hours != ''"
         ).fetchone()[0]
         out["with_vegetarian_tag"] = self.conn.execute(
-            "SELECT COUNT(*) FROM pois WHERE vegetarian IS NOT NULL"
+            "SELECT COUNT(*) FROM pois WHERE vegetarian IS NOT NULL OR vegan IS NOT NULL"
+        ).fetchone()[0]
+        out["with_vegetarian_affirmative"] = self.conn.execute(
+            "SELECT COUNT(*) FROM pois WHERE vegetarian = 1 OR vegan = 1"
         ).fetchone()[0]
         out["with_restroom_tag"] = self.conn.execute(
             "SELECT COUNT(*) FROM pois WHERE restroom IS NOT NULL"

@@ -42,6 +42,12 @@ class Poi:
     exit_ref: str | None = None
     updated_at: str | None = None
     tags: dict[str, str] = field(default_factory=dict)
+    # Provenance-aware stores (route packs) populate these; plain OSM stores leave them None/False.
+    vegetarian_confidence: str | None = None   # verified | reported | likely | unknown
+    vegetarian_likely: bool = False            # deterministic inference, never satisfies a hard constraint
+    vegan_confidence: str | None = None
+    restroom_confidence: str | None = None
+    opening_hours_confidence: str | None = None
 
 
 @dataclass
@@ -117,6 +123,7 @@ class Query:
     no_backtrack: bool = True
     require_restroom: bool | None = None
     require_vegetarian: bool | None = None
+    prefer_vegetarian: bool = False   # soft: may surface 'likely' places, labelled unverified
     min_alternatives: int = 1
     prefer_cluster: bool = False
     prefer_staffed: bool = False
@@ -155,3 +162,4 @@ class PlanResult:
     timings_ms: dict[str, float] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     preferences_updated: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)   # populated when the store has a coverage envelope

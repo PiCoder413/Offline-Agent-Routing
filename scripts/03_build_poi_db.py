@@ -93,7 +93,8 @@ def timestamp_str(obj) -> str | None:
 
 def kept_tags(tags) -> dict[str, str]:
     out = {}
-    for k, v in tags.items():
+    for tag in tags:
+        k, v = tag.k, tag.v
         if k in KEEP_TAG_KEYS or k.startswith(KEEP_TAG_PREFIXES):
             out[k] = v
     return out

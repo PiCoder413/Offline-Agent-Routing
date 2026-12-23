@@ -208,6 +208,17 @@ def test_find_sequence_food_then_fuel(router, store):
     assert res.verification is not None and res.verification.ok
 
 
+def test_find_sequence_step_verification_failure_keeps_details(router, store):
+    q = Query(
+        op="find_sequence",
+        steps=[Query(category="food", arrive_by_min=minutes_from_clock("08:05")), Query(category="fuel")],
+    )
+    res = planner(router, store).execute(make_itin(), q)
+    assert not res.ok
+    assert res.infeasible_reason == "verification_failed"
+    assert res.verification is not None and not res.verification.ok
+
+
 def test_reorder_without_precedence_picks_route_optimal_order(router, store):
     pending = [
         Stop("Good Fuel", 35.96, -120.0005, role="fuel", duration_min=5),

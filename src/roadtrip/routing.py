@@ -160,6 +160,24 @@ class ValhallaRouter:
                 d_row.append(None if d_val is None else float(d_val))
             times.append(t_row)
             dists.append(d_row)
+
+        # pyvalhalla 3.9.3 can return null cells for very long pairs in tiny
+        # matrices (observed for 1x1 and 2x2 calls across the ~322 km corridor
+        # past ~310 km, while 3x3+ matrices are populated). Fill a sparse set of
+        # missing off-diagonal cells with single-pair route() results.
+        missing = [
+            (i, j)
+            for i in range(len(sources))
+            for j in range(len(targets))
+            if times[i][j] is None and sources[i] != targets[j]
+        ]
+        for i, j in missing[:8]:
+            try:
+                r = self.route([sources[i], targets[j]], costing=costing)
+            except Exception:  # noqa: BLE001 - genuinely unroutable pairs stay None
+                continue
+            times[i][j] = r.time_s
+            dists[i][j] = r.dist_km
         return MatrixResult(times_s=times, dists_km=dists)
 
     def locate(self, point: LatLon, costing: str | None = None) -> LatLon:

@@ -60,6 +60,23 @@ class Preferences:
     prefer_cluster: bool = True
 
 
+def _is_staffed(poi: Poi) -> bool:
+    """True only when the POI carries an explicit affirmative staffed tag."""
+    return str(poi.tags.get("staffed", "")).strip().lower() in ("yes", "true", "1")
+
+
+def _sample_polyline(polyline: Polyline, n: int = 12) -> list[tuple[float, float]]:
+    """Evenly sample ``n`` points along a polyline for coverage checks."""
+    total = polyline.total_km
+    if total <= 0:
+        return [polyline.points[0], polyline.points[-1]]
+    return [polyline.point_at_km(total * i / (n - 1)) for i in range(n)]
+
+
+_ROUTING_OPS = {"find_stop", "find_sequence", "replace_stop", "remove_stop", "reorder_stops"}
+_COVERAGE_TOLERANCE_KM = 1.0
+
+
 def resolve_categories(category: str | None) -> tuple[str, ...] | None:
     """Map a user-facing category to stored POI categories (None = any)."""
     if category is None:
@@ -129,6 +146,10 @@ class RoadTripPlanner:
     # Public entry point
     # ------------------------------------------------------------------ #
     def execute(self, itinerary: Itinerary, query: Query, apply: bool = True) -> PlanResult:
+        if query.op in _ROUTING_OPS:
+            blocked = self._coverage_gate(itinerary, query)
+            if blocked is not None:
+                return blocked
         if query.op == "find_stop":
             return self.find_stop(itinerary, query, apply=apply)
         if query.op == "find_sequence":
@@ -209,8 +230,51 @@ class RoadTripPlanner:
             frac = min(1.0, query.lookahead_min / leg_min)
             window_end_km = leg_pl_total * frac
 
+        # --- coverage envelope: does this leg stay inside the loaded pack? --
+        coverage_fn = getattr(self.store, "coverage_status", None)
+        if coverage_fn is not None:
+            leg_uncovered = coverage_fn(_sample_polyline(leg_pl, 12))
+            if leg_uncovered:
+                worst = max(leg_uncovered, key=lambda t: t[2])
+                pack_buffer = getattr(self.store, "buffer_km", None)
+                coverage = {
+                    "covered": False,
+                    "status": "out_of_coverage",
+                    "reason": "leg_outside_pack",
+                    "pack_buffer_km": pack_buffer,
+                    "max_offset_km": worst[2],
+                    "point": {"lat": worst[0], "lon": worst[1]},
+                }
+                timings["total_ms"] = (time.perf_counter() - t_start) * 1000
+                return PlanResult(
+                    ok=False,
+                    op="find_stop",
+                    message=(
+                        "This leg goes beyond the loaded route pack "
+                        f"(up to {worst[2]:.1f} km from the pre-planned route; "
+                        f"pack buffer is {pack_buffer:g} km). Download an expanded route pack "
+                        "for this area while online, then retry."
+                    ),
+                    itinerary_before=itinerary,
+                    itinerary_after=itinerary,
+                    infeasible_reason="out_of_coverage",
+                    timings_ms=timings,
+                    notes=notes,
+                    coverage=coverage,
+                )
+
         # Radius around the highway we bother to look at (coarse bound only).
-        radius_km = max(0.5, min(25.0, max_detour * 0.75 + 0.5))
+        requested_radius_km = max(0.5, min(25.0, max_detour * 0.75 + 0.5))
+        radius_km = requested_radius_km
+        pack_radius = getattr(self.store, "coverage_radius_km", None)
+        radius_capped = False
+        if pack_radius is not None and radius_km > pack_radius:
+            radius_km = pack_radius
+            radius_capped = True
+            notes.append(
+                f"pack_coverage_limited: detour search radius {requested_radius_km:.1f} km "
+                f"capped at loaded pack buffer {pack_radius:g} km"
+            )
         bbox = bbox_expand_km(leg_pl.bbox_between(0.0, window_end_km), radius_km)
 
         # --- 1. spatial retrieval ------------------------------------------
@@ -222,6 +286,14 @@ class RoadTripPlanner:
         t0 = time.perf_counter()
         cands: list[Candidate] = []
         rejected: list[Candidate] = []
+        # Cluster counts are exit-level facts shared by every POI at an exit;
+        # load them in one batch query instead of one query per POI.
+        cluster_map: dict[int, dict[str, int]] = {}
+        exit_ids = [p.exit_osm_id for p in pois if p.exit_osm_id is not None]
+        if exit_ids and categories:
+            bulk = getattr(self.store, "cluster_counts_many", None)
+            if callable(bulk):
+                cluster_map = bulk(exit_ids, categories)
         window_frac = window_end_km / leg_pl_total
         window_end_min = leg_min * window_frac
         window_end_clock = arrival_anchor_min + window_end_min
@@ -258,10 +330,12 @@ class RoadTripPlanner:
             # hard attribute requirements (only verifiable facts satisfy a hard constraint)
             if query.require_vegetarian:
                 if not (poi.vegetarian is True or poi.vegan is True):
-                    c.rejected_reason = (
-                        "vegetarian_unknown" if poi.vegetarian is None and poi.vegan is None
-                        else "not_vegetarian"
-                    )
+                    if poi.vegetarian_likely:
+                        c.rejected_reason = "vegetarian_likely_unverified"
+                    elif poi.vegetarian is None and poi.vegan is None:
+                        c.rejected_reason = "vegetarian_unknown"
+                    else:
+                        c.rejected_reason = "not_vegetarian"
                     rejected.append(c)
                     continue
             if query.require_restroom:
@@ -275,7 +349,7 @@ class RoadTripPlanner:
 
             # cluster / alternatives
             c.cluster_id = poi.exit_osm_id
-            c.cluster_size = self._cluster_size(poi, categories)
+            c.cluster_size = self._cluster_size(poi, categories, cluster_map=cluster_map)
             if query.min_alternatives > 1 and (c.cluster_size or 1) < query.min_alternatives:
                 c.rejected_reason = "too_few_alternatives"
                 rejected.append(c)
@@ -288,6 +362,29 @@ class RoadTripPlanner:
         notes.append(f"retrieved {n_retrieved} POIs in corridor window; {len(cands)} passed pre-filters")
 
         if not cands:
+            if radius_capped and (
+                n_retrieved == 0
+                or any(c.rejected_reason == "outside_detour_radius" for c in rejected)
+            ):
+                coverage = {
+                    "covered": False,
+                    "status": "out_of_coverage",
+                    "reason": "search_radius_capped",
+                    "pack_buffer_km": pack_radius,
+                    "requested_radius_km": round(requested_radius_km, 3),
+                }
+                res = self._infeasible(
+                    itinerary, query, rejected, n_retrieved, timings,
+                    reason="out_of_coverage", notes=notes, target=target,
+                )
+                res.message = (
+                    "No candidates inside the loaded route pack buffer "
+                    f"({pack_radius:g} km; requested search radius {requested_radius_km:.1f} km). "
+                    "The detour may go beyond the loaded data; download an expanded route pack "
+                    "while online, then retry."
+                )
+                res.coverage = coverage
+                return res
             return self._infeasible(
                 itinerary, query, rejected, n_retrieved, timings,
                 reason=self._no_candidate_reason(rejected, max_detour),
@@ -303,12 +400,17 @@ class RoadTripPlanner:
             rejected.append(c)
 
         t0 = time.perf_counter()
-        locs = [(anchor.lat, anchor.lon)] + [(c.poi.lat, c.poi.lon) for c in shortlist] + [(nxt.lat, nxt.lon)]
-        mat = self.router.matrix(locs, locs)
+        anchor_loc = (anchor.lat, anchor.lon)
+        next_loc = (nxt.lat, nxt.lon)
+        cand_locs = [(c.poi.lat, c.poi.lon) for c in shortlist]
+        # Only three kinds of cells are needed: anchor->candidate, candidate->next
+        # and anchor->next. Two narrow matrices (~2N cells) are much cheaper than
+        # one full (N+2)^2 matrix and return the same times/distances.
+        mat_ac = self.router.matrix([anchor_loc], cand_locs + [next_loc])
+        mat_cb = self.router.matrix(cand_locs, [next_loc]) if cand_locs else None
         timings["matrix_ms"] = (time.perf_counter() - t0) * 1000
-        last = len(locs) - 1
-        t_ab = mat.time_s(0, last)
-        d_ab = mat.dist_km(0, last)
+        t_ab = mat_ac.time_s(0, len(cand_locs))
+        d_ab = mat_ac.dist_km(0, len(cand_locs))
         if t_ab is None:
             return self._infeasible(
                 itinerary, query, rejected, n_retrieved, timings,
@@ -317,11 +419,11 @@ class RoadTripPlanner:
 
         t0 = time.perf_counter()
         valid: list[Candidate] = []
-        for i, c in enumerate(shortlist, start=1):
-            t_ac = mat.time_s(0, i)
-            t_cb = mat.time_s(i, last)
-            d_ac = mat.dist_km(0, i)
-            d_cb = mat.dist_km(i, last)
+        for i, c in enumerate(shortlist):
+            t_ac = mat_ac.time_s(0, i)
+            d_ac = mat_ac.dist_km(0, i)
+            t_cb = mat_cb.time_s(i, 0) if mat_cb is not None else None
+            d_cb = mat_cb.dist_km(i, 0) if mat_cb is not None else None
             if t_ac is None or t_cb is None:
                 c.rejected_reason = "unroutable"
                 rejected.append(c)
@@ -356,6 +458,8 @@ class RoadTripPlanner:
 
             if c.poi.vegetarian is True or c.poi.vegan is True:
                 c.flags.append("vegetarian_verified")
+            elif c.poi.vegetarian_likely:
+                c.flags.append("vegetarian_likely_unverified")
             if c.poi.restroom is True or c.poi.category in ("restroom", "rest_area"):
                 c.flags.append("restroom_here")
             elif c.cluster_id is not None and self._exit_has_restroom(c.cluster_id):
@@ -382,9 +486,32 @@ class RoadTripPlanner:
             res.rejected_top = top_rejected
             return res
 
+        if query.prefer_staffed and not any(_is_staffed(c.poi) for c in valid):
+            notes.append("prefer_staffed: no shortlisted candidate has staffed=yes in local data; staffing unverified")
+
         valid.sort(key=lambda c: (c.score, -(c.cluster_size or 0), c.poi.name))
         selected = valid[0]
         alternatives = valid[1:6]
+
+        if query.prefer_vegetarian:
+            has_veg_evidence = any(
+                c.poi.vegetarian is True or c.poi.vegan is True or c.poi.vegetarian_likely
+                for c in valid
+            )
+            selected_likely_only = (
+                selected.poi.vegetarian_likely
+                and not (selected.poi.vegetarian is True or selected.poi.vegan is True)
+            )
+            if not has_veg_evidence:
+                notes.append(
+                    "prefer_vegetarian: no shortlisted candidate has vegetarian evidence in local data"
+                )
+            elif selected_likely_only:
+                evidence = selected.poi.tags.get("vegetarian_evidence", "")
+                notes.append(
+                    "prefer_vegetarian: selected place has only unverified (likely) vegetarian evidence"
+                    + (f" [{evidence}]" if evidence else "")
+                )
 
         # --- 4. apply + verify ---------------------------------------------
         message = self._describe_selection(selected, query, max_detour)
@@ -409,6 +536,7 @@ class RoadTripPlanner:
             t0 = time.perf_counter()
             verification = self._verify_insertion(
                 itinerary, after, inserted_index=target, max_detour_min=max_detour,
+                deadline_min=query.arrive_by_min,
             )
             timings["verify_ms"] = (time.perf_counter() - t0) * 1000
             if not verification.ok:
@@ -468,6 +596,8 @@ class RoadTripPlanner:
                     rejected_top=res.rejected_top,
                     itinerary_before=itinerary,
                     itinerary_after=itinerary,
+                    verification=res.verification,
+                    coverage=res.coverage,
                     infeasible_reason=res.infeasible_reason,
                     considered=res.considered,
                     timings_ms=timings,
@@ -708,10 +838,11 @@ class RoadTripPlanner:
         *,
         inserted_index: int,
         max_detour_min: float,
+        deadline_min: int | None = None,
     ) -> Verification:
         """Re-route the full modified itinerary and check hard constraints."""
         ir_after = _route_itinerary(self.router, after)
-        v = self._verify(after, ir_after)
+        v = self._verify(after, ir_after, deadline_min=deadline_min)
 
         # marginal detour measured on the real routes
         a = after.stops[inserted_index - 1]
@@ -795,24 +926,43 @@ class RoadTripPlanner:
         """Index of the next pending stop (or the destination) after the current position."""
         return 1
 
-    def _cluster_size(self, poi: Poi, categories: Sequence[str] | None) -> int:
+    def _cluster_size(
+        self,
+        poi: Poi,
+        categories: Sequence[str] | None,
+        *,
+        cluster_map: dict[int, dict[str, int]] | None = None,
+    ) -> int:
         """Number of same-category options at this POI's highway exit."""
         if poi.exit_osm_id is None:
             return 1
         cats = tuple(categories) if categories else ("fuel", "restaurant", "fast_food", "cafe")
-        counts = self.store.cluster_counts(poi.exit_osm_id, cats)
+        if cluster_map is not None:
+            counts = cluster_map.get(poi.exit_osm_id, {})
+        else:
+            cache = getattr(self, "_cluster_cache", None)
+            if cache is None:
+                cache = self._cluster_cache = {}
+            key = (poi.exit_osm_id, cats)
+            if key not in cache:
+                cache[key] = self.store.cluster_counts(poi.exit_osm_id, cats)
+            counts = cache[key]
         return max(1, sum(counts.values()))
 
     def _exit_has_restroom(self, exit_osm_id: int) -> bool:
         if not hasattr(self, "_restroom_cache"):
             self._restroom_cache: dict[int, bool] = {}
         if exit_osm_id not in self._restroom_cache:
-            rows = self.store.conn.execute(
-                "SELECT COUNT(*) FROM pois WHERE exit_osm_id = ? AND "
-                "(category IN ('restroom','rest_area') OR restroom = 1)",
-                (exit_osm_id,),
-            ).fetchone()
-            self._restroom_cache[exit_osm_id] = rows[0] > 0
+            checker = getattr(self.store, "exit_has_restroom", None)
+            if callable(checker):
+                self._restroom_cache[exit_osm_id] = bool(checker(exit_osm_id))
+            else:
+                rows = self.store.conn.execute(
+                    "SELECT COUNT(*) FROM pois WHERE exit_osm_id = ? AND "
+                    "(category IN ('restroom','rest_area') OR restroom = 1)",
+                    (exit_osm_id,),
+                ).fetchone()
+                self._restroom_cache[exit_osm_id] = rows[0] > 0
         return self._restroom_cache[exit_osm_id]
 
     @staticmethod
@@ -822,10 +972,15 @@ class RoadTripPlanner:
             score += 0.5
         if query.prefer_cluster or query.min_alternatives > 1:
             score -= 0.3 * min((c.cluster_size or 1) - 1, 3)
-        if query.prefer_staffed and "staffed" in c.poi.tags:
+        if query.prefer_staffed and _is_staffed(c.poi):
             score -= 0.5
         if query.require_vegetarian and (c.poi.vegetarian is True or c.poi.vegan is True):
             score -= 0.2
+        if query.prefer_vegetarian:
+            if c.poi.vegetarian is True or c.poi.vegan is True:
+                score -= 0.6
+            elif c.poi.vegetarian_likely:
+                score -= 0.35
         return score
 
     def _describe_selection(self, c: Candidate, query: Query, max_detour: float) -> str:
@@ -841,7 +996,59 @@ class RoadTripPlanner:
             parts.append("open at arrival (per posted hours)")
         elif c.open_status == "unknown":
             parts.append("opening hours unverified")
+        if (
+            poi.vegetarian_likely
+            and not (poi.vegetarian is True or poi.vegan is True)
+        ):
+            parts.append("vegetarian options reported (unverified)")
         return "; ".join(parts) + "."
+
+    def _coverage_gate(self, itinerary: Itinerary, query: Query) -> PlanResult | None:
+        """Reject routing requests whose itinerary stops fall outside the pack envelope."""
+        coverage_fn = getattr(self.store, "coverage_status", None)
+        if coverage_fn is None:
+            return None
+        uncovered = coverage_fn([(s.lat, s.lon) for s in itinerary.stops])
+        if not uncovered:
+            return None
+        offsets = {
+            (round(lat, 6), round(lon, 6)): offset_km for lat, lon, offset_km in uncovered
+        }
+        offending = []
+        for stop in itinerary.stops:
+            key = (round(stop.lat, 6), round(stop.lon, 6))
+            if key in offsets:
+                offending.append({
+                    "name": stop.name,
+                    "lat": stop.lat,
+                    "lon": stop.lon,
+                    "offset_km": offsets[key],
+                })
+        pack_buffer = getattr(self.store, "buffer_km", None)
+        coverage = {
+            "covered": False,
+            "status": "out_of_coverage",
+            "reason": "stop_outside_pack",
+            "pack_buffer_km": pack_buffer,
+            "uncovered_stops": offending,
+        }
+        detail = ", ".join(
+            f"{o['name']} ({o['offset_km']:.1f} km off the pre-planned route)" for o in offending
+        )
+        message = (
+            f"Request goes beyond the loaded route pack: {detail}; the pack covers only "
+            f"{pack_buffer:g} km around the pre-planned route (plus {_COVERAGE_TOLERANCE_KM:g} km tolerance). "
+            "Download an expanded route pack for this area while online, then retry."
+        )
+        return PlanResult(
+            ok=False,
+            op=query.op,
+            message=message,
+            itinerary_before=itinerary,
+            itinerary_after=itinerary,
+            infeasible_reason="out_of_coverage",
+            coverage=coverage,
+        )
 
     def _no_candidate_reason(self, rejected: Sequence[Candidate], max_detour: float) -> str:
         counts: dict[str, int] = {}
