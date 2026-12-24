@@ -40,6 +40,34 @@ def _digits(text: str) -> str:
     return _WORD_TO_DIGIT.sub(repl, text)
 
 
+def _negated_spans(t: str) -> list[tuple[int, int]]:
+    """Return spans where a request is explicitly negated.
+
+    Covers the common spoken forms: "no restroom needed", "don't need a
+    restroom", "not vegetarian", "we are not looking for parking", "don't
+    want coffee", "no vegetarian requirement". A negated category or
+    requirement must never be treated as a positive request.
+    """
+    patterns = (
+        r"\bno\s+(?:need\s+for\s+)?(?:a\s+|an\s+|the\s+)?(?:restroom|bathroom|vegetarian|vegan)\b[^.;]*",
+        r"\bno\s+vegetarian\s+requirement\b",
+        r"\bnot\s+(?:a\s+)?(?:vegetarian|vegan)\b",
+        r"\b(?:don't|do not|doesn't|never)\s+(?:need|want|require)[^.;,]*?\b(?:restroom|bathroom|toilet|washroom)\b[^.;,]*",
+        r"\bno\s+(?:restroom|bathroom|toilet|washroom)\s+(?:needed|required|necessary)\b",
+        r"\bnot\s+(?:looking\s+for|interested\s+in|after)\b[^.;,]*",
+        r"\b(?:don't|do not|doesn't)\s+(?:want|need)\b[^.;,]*",
+    )
+    spans: list[tuple[int, int]] = []
+    for pat in patterns:
+        for m in re.finditer(pat, t):
+            spans.append(m.span())
+    return spans
+
+
+def _in_negated_span(pos: int | None, spans: list[tuple[int, int]]) -> bool:
+    return pos is not None and any(start <= pos < end for start, end in spans)
+
+
 def _parse_clock(hour: str, minute: str | None, meridiem: str | None, *, default_pm_if_small: bool = True) -> int | None:
     h = int(hour)
     m = int(minute) if minute else 0
@@ -58,6 +86,7 @@ def parse(text: str) -> Query:
     raw = text
     t = _digits(_normalize(text))
     q = Query(raw_text=raw)
+    neg_spans = _negated_spans(t)
 
     # ---------------------------------------------------------------- preferences
     remembers_pref = bool(re.search(
@@ -100,7 +129,7 @@ def parse(text: str) -> Query:
         if m:
             q.max_detour_min = float(m.group(1))
         else:
-            m = re.search(r"(?:no more than|within|less than|at most) (\d+(?:\.\d+)?)[\s-]*(?:minutes?|mins?)\s*(?:detour|off)", t)
+            m = re.search(r"(?:no more than|within|less than|at most|not more than|don't take us more than|do not take us more than) (\d+(?:\.\d+)?)[\s-]*(?:minutes?|mins?)\s*(?:detour|off)", t)
             if m:
                 q.max_detour_min = float(m.group(1))
 
@@ -140,8 +169,15 @@ def parse(text: str) -> Query:
     # vegetarian / restrooms as requirements (not as the category itself).
     # Soft requests ("prefer vegetarian", "good vegetarian options",
     # "vegetarian-friendly") may surface *likely* evidence labelled unverified;
-    # everything else stays a hard verified-only requirement.
-    if re.search(r"\b(vegetarian|veggie|vegan)\b", t):
+    # everything else stays a hard verified-only requirement. Negated mentions
+    # ("not vegetarian", "no vegetarian requirement") set neither flag.
+    veg_m = re.search(r"\b(vegetarian|veggie|vegan)\b", t)
+    veg_negated = veg_m is not None and (
+        _in_negated_span(veg_m.start(), neg_spans)
+        or re.search(r"\b(?:not|no|isn't|is not|non-?)\s+(?:a\s+)?(?:vegetarian|veggie|vegan)\b", t)
+        or re.search(r"\bno\s+vegetarian\s+requirement\b", t)
+    )
+    if veg_m and not veg_negated:
         soft_veg_patterns = (
             r"\b(?:prefer|preferably|ideally|would (?:like|love|prefer)|i'?d (?:like|love|prefer)|"
             r"we'?d (?:like|love|prefer)|craving|fancy|feel like|in the mood for)\b"
@@ -160,13 +196,18 @@ def parse(text: str) -> Query:
         else:
             q.require_vegetarian = True
     positions = _category_positions(t)
+    # Negated category mentions ("not looking for parking", "don't want
+    # coffee") must not become stops or requirements.
+    for cat in positions:
+        if _in_negated_span(positions[cat], neg_spans):
+            positions[cat] = None
     mentions_restroom = positions["restroom"] is not None
 
     # alternatives / clusters
     if re.search(r"multiple (?:nearby )?|several (?:nearby )?(?:options|choices|places|restaurants)|more than one (?:option|choice|place|restaurant)|in case one is closed|backup option|back-up option", t):
         q.min_alternatives = max(q.min_alternatives, 2)
     else:
-        m = re.search(r"(\d+) (?:different )?(?:nearby )?(?:options|choices|places|restaurants)", t)
+        m = re.search(r"at least (\d+) other (?:food )?(?:options|choices|places|restaurants)", t) or re.search(r"(\d+) (?:different )?(?:nearby )?(?:other )?(?:options|choices|places|restaurants)", t)
         if m:
             q.min_alternatives = max(q.min_alternatives, int(m.group(1)))
     q.prefer_cluster = q.min_alternatives > 1 or bool(re.search(r"options nearby|cluster", t))
@@ -299,6 +340,7 @@ def _sequence_from_categories(q: Query, categories) -> Query:
 
 _FOOD_WORDS = r"(?:eat|food|dinner|lunch|breakfast|meal|restaurant)"
 _FUEL_WORDS = r"(?:gas|fuel|refuel|fill up|fill-up)"
+_CAFE_WORDS = r"(?:coffee|cafe|espresso|latte)"
 
 
 def _detect_precedence(t: str) -> tuple[str, str] | None:
@@ -319,4 +361,19 @@ def _detect_precedence(t: str) -> tuple[str, str] | None:
     for pat in fuel_then_food:
         if re.search(pat, t):
             return ("fuel", "food")
+    # Generic "<category> before/after <category>" for reorder requests
+    # ("coffee comes before gas"), covering categories beyond food/fuel.
+    before = re.search(
+        rf"\b({_CAFE_WORDS}|{_FUEL_WORDS}|{_FOOD_WORDS})\b[^.;]*?\bbefore\b[^.;]*?\b({_CAFE_WORDS}|{_FUEL_WORDS}|{_FOOD_WORDS})\b",
+        t,
+    )
+    if before:
+        def _to_cat(word: str) -> str:
+            if re.fullmatch(_CAFE_WORDS, word):
+                return "cafe"
+            if re.fullmatch(_FUEL_WORDS, word):
+                return "fuel"
+            return "food"
+
+        return (_to_cat(before.group(1)), _to_cat(before.group(2)))
     return None

@@ -55,6 +55,46 @@ from roadtrip.parser import parse
             {"op": "find_stop", "category": "restroom"},
         ),
         (
+            "Find a gas station — no restroom needed.",
+            {"op": "find_stop", "category": "fuel", "require_restroom": None},
+        ),
+        (
+            "We don't need a restroom, just gas.",
+            {"op": "find_stop", "category": "fuel", "require_restroom": None},
+        ),
+        (
+            "Somewhere to eat that is not vegetarian — we want meat.",
+            {"op": "find_stop", "category": "food", "require_vegetarian": None, "prefer_vegetarian": False},
+        ),
+        (
+            "Find food, no vegetarian requirement.",
+            {"op": "find_stop", "category": "food", "require_vegetarian": None, "prefer_vegetarian": False},
+        ),
+        (
+            "Any rest stop, but we don't need a bathroom.",
+            {"op": "find_stop", "category": "rest_area", "require_restroom": None},
+        ),
+        (
+            "We are not looking for parking, we need gas.",
+            {"op": "find_stop", "category": "fuel"},
+        ),
+        (
+            "We don't want coffee, find us lunch instead.",
+            {"op": "find_stop", "category": "food"},
+        ),
+        (
+            "Don't take us more than 5 minutes off the highway — find coffee.",
+            {"op": "find_stop", "category": "cafe", "max_detour_min": 5.0},
+        ),
+        (
+            "Show me a diner with at least 3 other food options nearby.",
+            {"op": "find_stop", "category": "food", "min_alternatives": 3},
+        ),
+        (
+            "Rearrange the stops so coffee comes before gas.",
+            {"op": "reorder_stops", "precedences": [("cafe", "fuel")]},
+        ),
+        (
             "Find coffee within 3 minutes off the highway.",
             {"op": "find_stop", "category": "cafe", "max_detour_min": 3.0},
         ),
