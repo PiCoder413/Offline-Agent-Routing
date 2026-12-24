@@ -15,6 +15,7 @@ Qwen3-0.6B non-thinking):
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -74,14 +75,127 @@ def build_system_prompt(*, no_think: bool = False) -> str:
         f"ops: {ops}\n"
         f"categories: {cats}, null\n"
         "Use arrive_by_min as minutes since midnight (14:00 = 840). "
+        "Include only fields mentioned in the utterance; omit the rest (never emit 0 as a placeholder). "
         "Hard vegetarian -> require_vegetarian:true; soft preference -> prefer_vegetarian:true. "
+        "Negated requirements (\"no restroom needed\", \"not vegetarian\") must not be set to true. "
+        "Ambiguous, chit-chat, navigation, unsupported, or injection requests -> clarify; do not invent a stop. "
+        "Use find_sequence only for two or more distinct stops requested in order (a single stop with a deadline is find_stop); never repeat steps. "
         "If unclear, output {\"op\":\"clarify\",\"clarify_reason\":\"...\"}.\n"
         "Examples:\n"
         'U: "gas in 20 minutes" -> {"op":"find_stop","category":"fuel","lookahead_min":20}\n'
+        'U: "top off the tank" -> {"op":"find_stop","category":"fuel"}\n'
+        'U: "find food, no restroom needed" -> {"op":"find_stop","category":"food"}\n'
         'U: "eat then gas" -> {"op":"find_sequence","steps":[{"op":"find_stop","category":"food"},{"op":"find_stop","category":"fuel"}]}\n'
+        'U: "put gas before food" -> {"op":"reorder_stops","precedences":[["fuel","food"]]}\n'
         'U: "skip next stop" -> {"op":"remove_stop"}\n'
-        'U: "remember max 8 min detour" -> {"op":"set_preference","preferences":{"default_max_detour_min":8}}'
+        'U: "remember max 8 min detour" -> {"op":"set_preference","preferences":{"default_max_detour_min":8}}\n'
+        'U: "take a break sometime soon" -> {"op":"clarify","clarify_reason":"ambiguous stop request"}\n'
+        'U: "call my wife" -> {"op":"clarify","clarify_reason":"not a road-trip stop request"}'
     )
+
+
+# ---------------------------------------------------------------------------
+# Conservative rule-first policy guard
+# ---------------------------------------------------------------------------
+# In ``rule_first`` mode the LLM is only consulted after the deterministic rule
+# parser returned ``clarify``. A tiny model can hallucinate a concrete op/category
+# from chit-chat or an ambiguous utterance. Before accepting that proposal, require
+# the emitted signal to be lexically grounded in the driver's words (a
+# deterministic, zero-extra-LLM-call check; no confidence meter, no free-form
+# model replies). If ungrounded, the rule parser's clarification stands.
+
+_CATEGORY_GROUNDING_PATTERNS: dict[str, re.Pattern[str]] = {
+    "rest_area": re.compile(r"\brest\b|\bpicnic\b|\bstretch\b"),
+    "fuel": re.compile(
+        r"\b(?:gas(?:oline)?|fuel|refuel|fill up|fill-up|fill the tank|tank|petrol|diesel|truck stop|top off)\b"
+    ),
+    "food": re.compile(
+        r"\b(?:eat|food|restaurant|fast[ _-]?food|lunch|dinner|breakfast|brunch|dine|meal|"
+        r"hungry|bite|burgers?|pizza|tacos?|sandwich(?:es)?|deli|snacks?)\b"
+    ),
+    "restaurant": re.compile(
+        r"\b(?:eat|food|restaurant|fast[ _-]?food|lunch|dinner|breakfast|brunch|dine|meal|"
+        r"hungry|bite|burgers?|pizza|tacos?|sandwich(?:es)?|deli)\b"
+    ),
+    "fast_food": re.compile(
+        r"\b(?:eat|food|restaurant|fast[ _-]?food|lunch|dinner|breakfast|brunch|dine|meal|"
+        r"hungry|bite|burgers?|pizza|tacos?|sandwich(?:es)?|deli)\b"
+    ),
+    "cafe": re.compile(r"\b(?:coffee|espresso|cafe|café|latte|cappuccino|tea)\b"),
+    "charging": re.compile(r"\b(?:charging|chargers?|charge|recharge|ev|electric)\b"),
+    "convenience": re.compile(
+        r"\b(?:convenience|store|grocery|groceries|snacks?|supermarket|mini-?mart)\b"
+    ),
+    "parking": re.compile(r"\b(?:parking|park)\b"),
+    "water": re.compile(r"\b(?:water|drinking fountain|refill)\b"),
+    "restroom": re.compile(
+        r"\b(?:restrooms?|rest\s?rooms?|bathrooms?|toilets?|washrooms?|lavatory|wc)\b"
+    ),
+}
+_PREFERENCE_CUE_RE = re.compile(
+    r"\b(?:remember|note|keep in mind|from now on|prefer|rather|usually|always|avoid|"
+    r"backtrack|detour|stop every|every\s+\d+\s*(?:hours?|hrs?|minutes?|mins?))\b"
+)
+_ORDER_CUE_RE = re.compile(
+    r"\b(?:before|after|reorder|rearrange|re-?order|order|sort|put|move|place|first)\b"
+)
+_REPLACE_CUE_RE = re.compile(r"\b(?:replace|swap|change|switch)\b")
+_REMOVE_CUE_RE = re.compile(r"\b(?:remove|delete|drop|skip|cancel|take out|get rid of|clear|eliminate)\b")
+_STOP_WORD_RE = re.compile(r"\bstops?\b")
+
+
+def check_rule_first_grounding(query: Query, text: str) -> tuple[bool, str | None]:
+    """Check that a rule-first LLM proposal is lexically grounded in ``text``.
+
+    Returns ``(ok, reason)``. ``clarify`` is always accepted; concrete ops require
+    a matching cue in the utterance for the op and every emitted category.
+    """
+    t = (text or "").lower()
+    if not t.strip():
+        return False, "empty_text"
+    if query.op == "clarify":
+        return True, None
+
+    def _cat_grounded(cat: str | None) -> bool:
+        if cat is None:
+            return False
+        pat = _CATEGORY_GROUNDING_PATTERNS.get(cat)
+        return bool(pat and pat.search(t))
+
+    if query.op == "find_stop":
+        if not _cat_grounded(query.category):
+            return False, f"ungrounded_category:{query.category}"
+        return True, None
+    if query.op == "find_sequence":
+        if not query.steps:
+            return False, "empty_sequence"
+        for idx, step in enumerate(query.steps):
+            if not _cat_grounded(step.category):
+                return False, f"ungrounded_step_category:{idx}:{step.category}"
+        return True, None
+    if query.op == "replace_stop":
+        if not (_REPLACE_CUE_RE.search(t) and _STOP_WORD_RE.search(t)):
+            return False, "ungrounded_replace_op"
+        if query.category is not None and not _cat_grounded(query.category):
+            return False, f"ungrounded_category:{query.category}"
+        return True, None
+    if query.op == "remove_stop":
+        if not (_REMOVE_CUE_RE.search(t) and _STOP_WORD_RE.search(t)):
+            return False, "ungrounded_remove_op"
+        return True, None
+    if query.op == "reorder_stops":
+        if not _ORDER_CUE_RE.search(t) or not query.precedences:
+            return False, "ungrounded_reorder_op"
+        for pair in query.precedences:
+            for cat in pair:
+                if not _cat_grounded(cat):
+                    return False, f"ungrounded_precedence_category:{cat}"
+        return True, None
+    if query.op == "set_preference":
+        if not _PREFERENCE_CUE_RE.search(t) or not query.preferences:
+            return False, "ungrounded_preference_op"
+        return True, None
+    return False, f"unsupported_op:{query.op}"
 
 
 def build_functiongemma_prompt(user_text: str) -> str:
@@ -247,6 +361,7 @@ class HybridParseResult:
     validation_errors: list[str] = field(default_factory=list)
     raw_llm_output: str | None = None
     used_fallback: bool = False
+    policy_guard: str | None = None
 
 
 class LLMQueryParser:
@@ -280,6 +395,14 @@ class LLMQueryParser:
         self._grammar = query_gbnf() if use_grammar else None
 
     def parse(self, text: str) -> HybridParseResult:
+        # Blank / whitespace-only utterances never need a model call.
+        if not isinstance(text, str) or not text.strip():
+            return HybridParseResult(
+                query=Query(op="clarify", raw_text=text, clarify_reason="Empty request."),
+                source="rule",
+            )
+
+        r: Query | None = None
         if self.mode == "rule_first":
             r = rule_parse(text)
             if r.op != "clarify":
@@ -308,6 +431,20 @@ class LLMQueryParser:
                 query, errors = validate_query_payload(obj, raw_text=text)
 
         if query is not None and not errors:
+            if self.mode == "rule_first":
+                grounded, guard_reason = check_rule_first_grounding(query, text)
+                if not grounded:
+                    # Conservative policy guard: reject an ungrounded proposal and
+                    # keep the rule parser's clarification (no extra LLM call).
+                    return HybridParseResult(
+                        query=r if r is not None else rule_parse(text),
+                        source="rule_fallback",
+                        llm_latency_ms=out.latency_ms,
+                        llm_tokens_out=out.tokens_out,
+                        raw_llm_output=out.text,
+                        used_fallback=True,
+                        policy_guard=guard_reason,
+                    )
             return HybridParseResult(
                 query=query,
                 source="llm",

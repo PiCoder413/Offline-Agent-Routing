@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import json
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .models import Query
+from .models import FOOD_CATEGORIES, Query
 from .parser import parse as rule_parse
 from .parser_llm import HybridParseResult, LLMQueryParser
 from .simulator import DriveSimulator
@@ -41,12 +41,36 @@ class ParserEvalCase:
     note: str | None = None
 
 
+def normalize_category_for_scoring(category: str | None, expected: str | None = None) -> str | None:
+    """Opt-in lenient category normalization for scoring only.
+
+    When the expected category is ``food`` (the app's umbrella food query),
+    treat ``restaurant`` / ``fast_food`` / ``cafe`` as ``food``. All other
+    comparisons stay strict. Default benchmark metrics do not use this helper
+    unless a caller passes ``lenient_categories=True`` to :func:`evaluate_parser`.
+    """
+    if category is None:
+        return None
+    if expected == "food" and category in FOOD_CATEGORIES:
+        return "food"
+    return category
+
+
+def _category_matches(actual: str | None, expected_allowed: Sequence[str], *, lenient: bool) -> bool:
+    if not lenient or "food" not in expected_allowed:
+        return actual in expected_allowed
+    norm_actual = normalize_category_for_scoring(actual, "food")
+    return norm_actual in {normalize_category_for_scoring(c, "food") for c in expected_allowed}
+
+
 def _norm(value: Any) -> Any:
-    """Normalize tuples/lists for JSON-comparable field checks."""
+    """Normalize tuples/lists/dataclasses for JSON-comparable field checks."""
     if isinstance(value, (list, tuple)):
         return [_norm(v) for v in value]
     if isinstance(value, dict):
         return {k: _norm(v) for k, v in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _norm(getattr(value, f.name)) for f in dataclass_fields(value)}
     return value
 
 
@@ -54,6 +78,24 @@ def _field_matches(key: str, expected: Any, actual: Any) -> bool:
     # A null expectation on nullable hard-requirement flags means "must not be required".
     if expected is None and key in ("require_restroom", "require_vegetarian"):
         return actual in (None, False)
+    if key == "steps":
+        # Ordered sequence steps: compare each expected step dict on the keys it lists
+        # (Query step objects are dataclasses, not plain dicts).
+        if not isinstance(actual, (list, tuple)) or not isinstance(expected, (list, tuple)):
+            return False
+        if len(actual) != len(expected):
+            return False
+        for exp_step, act_step in zip(expected, actual):
+            if not isinstance(exp_step, dict):
+                return False
+            for step_key, step_expected in exp_step.items():
+                if isinstance(act_step, dict):
+                    step_actual = act_step.get(step_key, object())
+                else:
+                    step_actual = getattr(act_step, step_key, object())
+                if not _field_matches(step_key, step_expected, step_actual):
+                    return False
+        return True
     return _norm(actual) == _norm(expected)
 
 
@@ -114,12 +156,18 @@ def evaluate_parser(
     *,
     name: str = "rule",
     results_out: list[HybridParseResult] | None = None,
+    lenient_categories: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a parser on ``cases`` and return a JSON-serializable summary.
 
     When ``results_out`` is provided, each :class:`HybridParseResult` is appended
     to it so callers (e.g. simulator checks) can reuse the parse without paying
     for a second LLM call.
+
+    ``lenient_categories`` is opt-in: when true, category scoring counts
+    ``restaurant``/``fast_food``/``cafe`` as ``food`` when the expected
+    category includes ``food`` (see :func:`normalize_category_for_scoring`).
+    Default metric definitions are strict and unchanged.
     """
     rows: list[dict[str, Any]] = []
     latencies: list[float] = []
@@ -166,12 +214,12 @@ def evaluate_parser(
         cat_ok: bool | None = None
         if case.category_any is not None:
             cat_total += 1
-            cat_ok = q.category in case.category_any
+            cat_ok = _category_matches(q.category, case.category_any, lenient=lenient_categories)
             if cat_ok:
                 cat_match += 1
         elif case.expected_category is not None:
             cat_total += 1
-            cat_ok = q.category == case.expected_category
+            cat_ok = _category_matches(q.category, (case.expected_category,), lenient=lenient_categories)
             if cat_ok:
                 cat_match += 1
 

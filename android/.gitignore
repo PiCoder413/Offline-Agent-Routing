@@ -1,0 +1,15 @@
+.gradle/
+build/
+*/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+
+# Binaries / models are staged locally, never committed
+app/src/main/assets/*.sqlite
+app/src/main/assets/*.gguf
+app/src/main/assets/query.gbnf
+app/src/main/assets/model-en-us/
+app/src/main/assets/models/
+android/results/

@@ -189,7 +189,14 @@ def mcp_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
-def query_gbnf() -> str:
+_CONTAINER_FIELDS_BY_OP: dict[str, tuple[str, ...]] = {
+    "find_sequence": ("precedences", "steps"),
+    "reorder_stops": ("precedences",),
+    "set_preference": ("preferences",),
+}
+
+
+def query_gbnf(op: str | None = None) -> str:
     """Compact GBNF grammar for llama.cpp constrained decoding of a ``Query`` JSON object.
 
     Restricts keys, ops, and category enums at decode time so 270M–600M models
@@ -199,8 +206,18 @@ def query_gbnf() -> str:
     once). An unbounded ``field)*`` repetition lets tiny models loop on the same
     key (e.g. ``"require_restroom":true`` x N) until ``max_tokens`` truncates the
     JSON; ordered slots prevent that while still allowing any subset of fields.
+
+    Optional numeric/boolean slots accept ``null`` or omission (never a ``0``
+    placeholder that looks like a real value but fails bounds validation).
+    When ``op`` is given, the grammar is narrowed to that op's allowed container
+    fields (``steps`` only for find_sequence, ``precedences`` only for
+    reorder_stops/find_sequence, ``preferences`` only for set_preference) and the
+    op literal is fixed. Default (``op=None``) is the full backward-compatible
+    grammar.
     """
-    ops = " | ".join(f'"\\"{op}\\""' for op in ALLOWED_OPS)
+    if op is not None and op not in ALLOWED_OPS:
+        raise ValueError(f"unsupported op: {op}")
+    ops = " | ".join(f'"\\"{op_name}\\""' for op_name in ALLOWED_OPS)
     cats = " | ".join(f'"\\"{c}\\""' for c in ALLOWED_CATEGORIES)
 
     def opt(name: str, value: str) -> str:
@@ -212,24 +229,24 @@ def query_gbnf() -> str:
     # Canonical ascending field order shared by top-level Query and sequence steps.
     common_fields: list[tuple[str, str]] = [
         ("category", "cat"),
-        ("lookahead_min", "numnull"),
-        ("max_detour_min", "numnull"),
-        ("no_backtrack", "bool"),
+        ("lookahead_min", "lookahead"),
+        ("max_detour_min", "maxdetour"),
+        ("no_backtrack", "boolnull"),
         ("require_restroom", "boolnull"),
         ("require_vegetarian", "boolnull"),
-        ("prefer_vegetarian", "bool"),
-        ("min_alternatives", "int"),
-        ("prefer_cluster", "bool"),
-        ("prefer_staffed", "bool"),
-        ("stop_duration_min", "numnull"),
+        ("prefer_vegetarian", "boolnull"),
+        ("min_alternatives", "minalt"),
+        ("prefer_cluster", "boolnull"),
+        ("prefer_staffed", "boolnull"),
+        ("stop_duration_min", "duration"),
         ("arrive_by_min", "intnull"),
     ]
-    top_entries = common_fields + [
-        ("precedences", "pairs"),
-        ("preferences", "prefs"),
-        ("steps", "steps"),
-        ("clarify_reason", "strnull"),
-    ]
+    container_entries: dict[str, tuple[str, str]] = {
+        "precedences": ("precedences", "pairs"),
+        "preferences": ("preferences", "prefs"),
+        "steps": ("steps", "steps"),
+    }
+
     # Capped repetition for arrays: up to `n` items, no unbounded `*` loops.
     def repeat(unit: str, n: int) -> str:
         return f"{unit}" + "".join(f'(ws "," ws {unit})?' for _ in range(n - 1))
@@ -237,10 +254,10 @@ def query_gbnf() -> str:
     def pref(name: str, value: str) -> str:
         return f'"\\"{name}\\"" ws ":" ws {value}'
 
-    p1 = pref("default_max_detour_min", "num")
-    p2 = pref("no_backtrack", "bool")
-    p3 = pref("stop_every_min", "intnull")
-    p4 = pref("prefer_cluster", "bool")
+    p1 = pref("default_max_detour_min", "prefdetour")
+    p2 = pref("no_backtrack", "boolnull")
+    p3 = pref("stop_every_min", "prefstop")
+    p4 = pref("prefer_cluster", "boolnull")
     # Ordered optional keys with no leading comma: {p1 [p2] [p3] [p4]} | ...
     prefs_alt = " | ".join([
         f"({p1} (ws \",\" ws {p2})? (ws \",\" ws {p3})? (ws \",\" ws {p4})?)",
@@ -248,18 +265,45 @@ def query_gbnf() -> str:
         f"({p3} (ws \",\" ws {p4})?)",
         f"({p4})",
     ])
+    op_rule = f"op ::= {ops}" if op is None else f'op ::= "\\"{op}\\""'
+    clarify_slot = opt("clarify_reason", "strnull")
+
+    def branch(op_name: str) -> str:
+        allowed = _CONTAINER_FIELDS_BY_OP.get(op_name, ())
+        parts = [f'"\\"{op_name}\\""', "commonslots"]
+        for container in ("precedences", "preferences", "steps"):
+            if container not in allowed:
+                continue
+            cname, value = container_entries[container]
+            if container == "steps" and op_name == "find_sequence":
+                # find_sequence requires at least one step; never emit an empty array.
+                parts.append(f'ws "," ws "\\"{cname}\\"" ws ":" ws steps')
+            else:
+                parts.append(opt(cname, value))
+        parts.append(clarify_slot)
+        return "(" + " ".join(p for p in parts if p) + ")"
+
+    op_branches = ALLOWED_OPS if op is None else (op,)
+    root_alt = " | ".join(branch(name) for name in op_branches)
 
     return "\n".join([
-        'root ::= ws "{" ws "\\"op\\"" ws ":" ws op'
-        f" {slots(top_entries)} ws \"}}\" ws",
-        f"op ::= {ops}",
+        'root ::= ws "{" ws "\\"op\\"" ws ":" ws '
+        f"({root_alt}) ws \"}}\" ws",
+        f"commonslots ::= {slots(common_fields)}",
+        op_rule,
         f"cat ::= {cats} | \"null\"",
         'bool ::= "true" | "false"',
         'boolnull ::= bool | "null"',
-        'num ::= ("0" | [1-9][0-9]*) ("." [0-9]+)?',
-        'numnull ::= num | "null"',
+        # Bounds-aware numeric rules: no bare "0"/"0.0"/0.x placeholders where the
+        # validator requires >= 1, and null remains available for "unmentioned".
+        'lookahead ::= ([1-9] | [1-9][0-9] | [1-5][0-9][0-9]) ("." [0-9]+)? | "600" | "null"',
+        'maxdetour ::= "0." [0-9]* [1-9] [0-9]* | ([1-9] | [1-5][0-9]) ("." [0-9]+)? | "60" | "null"',
+        'duration ::= ([1-9] | [1-9][0-9] | "1"[0-9][0-9] | "2"[0-3][0-9]) ("." [0-9]+)? | "240" | "null"',
+        'minalt ::= [1-9] | "10" | "null"',
         'int ::= "0" | [1-9][0-9]*',
         'intnull ::= int | "null"',
+        'prefdetour ::= "0." [5-9] [0-9]* | ([1-9] | [1-5][0-9]) ("." [0-9]+)? | "60" | "null"',
+        'prefstop ::= "1"[5-9] | [2-9][0-9] | [1-5][0-9][0-9] | "600" | "null"',
         'str ::= "\\"" [^"\\\\\\n]{0,120} "\\""',
         'strnull ::= str | "null"',
         'pair ::= "[" ws cat ws "," ws cat ws "]"',
@@ -267,10 +311,13 @@ def query_gbnf() -> str:
         f'prefs ::= "{{" ws ({prefs_alt})? ws "}}"',
         'step ::= "{" ws "\\"op\\"" ws ":" ws "\\"find_stop\\""'
         f" {slots(common_fields)} ws \"}}\"",
-        f'steps ::= "[" ws ({repeat("step", 6)})? ws "]"',
-        # Bounded whitespace: an unbounded `*` lets thinking-mode models loop on
-        # whitespace until max_tokens instead of emitting the JSON object.
-        "ws ::= [ \\t\\n]{0,2}",
+        # Decode-time cap of 4 steps keeps tiny-model output within the 80-token
+        # budget; the contract (JSON Schema/validator) still accepts up to 6.
+        f'steps ::= "[" ws {repeat("step", 4)} ws "]"',
+        # Single optional space: keeps decoded JSON compact (no pretty-print
+        # indentation eating the 80-token budget) and never lets a model loop on
+        # whitespace. JSON semantics are unchanged.
+        'ws ::= " "?',
     ])
 
 
@@ -388,7 +435,8 @@ def _validate_single(
                 kwargs[field_name] = data[field_name]
 
     for field_name in ("no_backtrack", "prefer_vegetarian", "prefer_cluster", "prefer_staffed"):
-        if field_name in data:
+        # Explicit null is treated as absent (tiny models emit null placeholders).
+        if field_name in data and data[field_name] is not None:
             if not isinstance(data[field_name], bool):
                 errors.append(f"invalid_type:{field_name}")
             else:
@@ -405,6 +453,8 @@ def _validate_single(
             precs = data["precedences"]
             if not isinstance(precs, list):
                 errors.append("invalid_type:precedences")
+            elif precs and op not in ("reorder_stops", "find_sequence"):
+                errors.append(f"precedences_not_allowed_for_op:{op}")
             else:
                 parsed_precs: list[tuple[str, str]] = []
                 for idx, pair in enumerate(precs):
@@ -423,19 +473,22 @@ def _validate_single(
             prefs = data["preferences"]
             if not isinstance(prefs, dict):
                 errors.append("invalid_type:preferences")
+            elif prefs and op != "set_preference":
+                errors.append(f"preferences_not_allowed_for_op:{op}")
             else:
                 parsed_prefs: dict[str, Any] = {}
                 for k, v in prefs.items():
                     if k not in ALLOWED_PREFERENCE_KEYS:
                         errors.append(f"unknown_preference_key:{k}")
                         continue
+                    if v is None:
+                        # Explicit null placeholder = absent, never 0.
+                        continue
                     if k in ("no_backtrack", "prefer_cluster"):
                         if not isinstance(v, bool):
                             errors.append(f"invalid_preference_type:{k}")
                         else:
                             parsed_prefs[k] = v
-                    elif k == "stop_every_min" and v is None:
-                        parsed_prefs[k] = None
                     else:
                         lo, hi = PREFERENCE_BOUNDS[k]
                         if not _is_number(v) or not (lo <= float(v) <= hi):
@@ -450,6 +503,8 @@ def _validate_single(
                 errors.append("invalid_type:steps")
             elif len(raw_steps) > 6:
                 errors.append("too_many_steps")
+            elif raw_steps and op != "find_sequence":
+                errors.append(f"steps_not_allowed_for_op:{op}")
             else:
                 parsed_steps: list[Query] = []
                 for idx, step_data in enumerate(raw_steps):

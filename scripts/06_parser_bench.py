@@ -46,6 +46,8 @@ SUITES = {
     "scenarios": lambda: load_scenario_cases(),
     "breadth": lambda: load_eval_suite(ROOT / "data" / "parser_breadth.json"),
     "adversarial": lambda: load_eval_suite(ROOT / "data" / "parser_adversarial.json"),
+    "large_dev": lambda: load_eval_suite(ROOT / "data" / "parser_suite_large_dev.json"),
+    "large_heldout": lambda: load_eval_suite(ROOT / "data" / "parser_suite_large_heldout.json"),
 }
 
 
@@ -82,6 +84,8 @@ def _load_cases(suite: str) -> list[ParserEvalCase]:
         for key in ("scenarios", "breadth", "adversarial"):
             cases.extend(SUITES[key]())
         return cases
+    if suite == "large":
+        return SUITES["large_dev"]() + SUITES["large_heldout"]()
     return SUITES[suite]()
 
 
@@ -146,7 +150,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-pid", type=int, default=None, help="PID of llama-server for RSS/CPU sampling")
     ap.add_argument("--model-id", default="model")
     ap.add_argument("--mode", choices=["rule", "rule_first", "llm_first", "llm_only"], default="rule")
-    ap.add_argument("--suite", choices=["scenarios", "breadth", "adversarial", "all"], default="scenarios")
+    ap.add_argument(
+        "--suite",
+        choices=["scenarios", "breadth", "adversarial", "all", "large_dev", "large_heldout", "large"],
+        default="scenarios",
+    )
     ap.add_argument("--no-think", action="store_true", help="prepend /no_think to the system prompt")
     ap.add_argument("--no-grammar", action="store_true", help="disable GBNF constrained decoding (ablation)")
     ap.add_argument("--max-tokens", type=int, default=80)
