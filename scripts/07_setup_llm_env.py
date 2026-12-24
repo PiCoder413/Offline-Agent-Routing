@@ -178,11 +178,13 @@ def install_server() -> Path:
     return existing
 
 
-def download_models() -> list[Path]:
+def download_models(model_ids: list[str] | None = None) -> list[Path]:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     done: list[Path] = []
     for m in manifest["models"]:
+        if model_ids and m["id"] not in model_ids:
+            continue
         if m.get("gated") or m.get("status") == "queued_gated":
             print(f"skip gated/queued model: {m['id']}")
             continue
@@ -212,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--install-server", action="store_true")
     ap.add_argument("--download-models", action="store_true")
+    ap.add_argument("--model-id", action="append", help="limit --download-models to this model id (repeatable)")
     ap.add_argument("--all", action="store_true")
     args = ap.parse_args(argv)
     if args.probe:
@@ -219,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.install_server or args.all:
         install_server()
     if args.download_models or args.all:
-        download_models()
+        download_models(args.model_id)
     return 0
 
 

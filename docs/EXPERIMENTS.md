@@ -45,8 +45,8 @@ Reproduce build bug fix: `osmium==4.4.0` `TagList` has no `.items()`;
 .venv/bin/python -m pytest -q
 ```
 
-Result: **219 passed** (207 offline unit tests + 12 data-dependent integration
-tests). Breakdown: `test_geo.py` 12, `test_hours.py` 22, `test_parser.py` 87,
+Result: **229 passed** (217 offline unit tests + 12 data-dependent integration
+tests). Breakdown: `test_geo.py` 12, `test_hours.py` 22, `test_parser.py` 97,
 `test_planner_fake.py` 18, `test_routepack.py` 7,
 `test_routepack_store.py` 17, `test_simulator.py` 9, `test_registry.py` 9,
 `test_entity_resolution.py` 7, `test_phase2_voice_llm.py` 14,
@@ -411,18 +411,98 @@ the hybrid schema figure reflects the LLM attempt on rows where it was called.
   `set_preference`). Qwen3 was more conservative on `clarify` rows (op 90.6%,
   equal to rule baseline). Qwen3 `rule_first` p50 1.13 s / p95 1.79 s and
   Qwen2.5 p50 1.32 s / p95 4.01 s (LLM-invoked rows only).
-- **Negation remains unsolved.** Negation-tag accuracy is 0–25% across every
-  run. The rule parser silently sets `require_restroom=True` for "no restroom
-  needed" and `require_vegetarian=True` for "not vegetarian", and turns some
-  negated requests into `find_sequence`. Because `rule_first` only consults the
-  LLM when the rule parser returns `clarify`, these silent misses (12–13 per
-  suite) never reach the LLM. The tiny models themselves also fail these rows
-  when called. Fixing rule-parser negation/silent misses is necessary before
-  `rule_first` can improve meaningfully on this suite.
+- **Negation (fixed after the bench, 2026-12-23).** Negation-tag accuracy was
+  0–25% across every bench run: the rule parser silently set
+  `require_restroom=True` for "no restroom needed" and
+  `require_vegetarian=True` for "not vegetarian", and turned some negated
+  requests into `find_sequence`. Because `rule_first` only consulted the LLM
+  when the rule parser returned `clarify`, these silent misses (12–13 per
+  suite) never reached the LLM, and the tiny models themselves also failed
+  these rows when called. `parser.py` now detects negated spans (no/not/
+  don't/don't want forms), suppresses the negated category/requirement,
+  handles "don't take us more than N minutes off", "at least N other food
+  options", and generic "<category> before <category>" reordering. Re-run
+  rule baseline (127 cases): schema 100%, op 92.1%, category 97.3%, field
+  91.7%, silent_miss 4 (was 13), negation-tag 8/8. The Qwen bench reports
+  above are unchanged (they predate this fix; `rule_first` would now call the
+  LLM on fewer rows).
 
 Reports saved (gitignored): `docs/results/parser_bench_rule_all.json`,
 `parser_bench_qwen25_{llm_only_grammar,llm_only_nogrammar,llm_first_grammar,rule_first_grammar}.json`,
 `parser_bench_qwen3_{llm_only_grammar,llm_only_nogrammar,llm_first_grammar,rule_first_grammar}.json`.
+
+### 8d. Capacity probe: Qwen2.5-1.5B-Instruct Q4_K_M (2026-12-23)
+
+Question: does more model capacity fix the failures the 0.5B/0.6B models showed?
+Same 127 cases, same GBNF grammar, same `llama-server` b13665 (4 threads,
+ctx 1024), `qwen2.5-1.5b-instruct-q4_k_m.gguf` (1,117 MB, sha256
+`6a1a2eb6...e9407e`, official `Qwen/Qwen2.5-1.5B-Instruct-GGUF`, Apache-2.0).
+Peak RSS ~1.87 GB (vs ~646 MB for 0.5B).
+
+| Run | Schema-valid | op acc | cat acc | field acc | LLM calls | fb% | silent miss | p50 ms | p95 ms | tok p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| rule baseline (post-negation fix) | 100% | 92.1% | 97.3% | 91.7% | 0% | 0% | 4 | – | – | – |
+| 1.5B `llm_only` GBNF | 78.0% | 69.3% | 52.7% | 27.8% | 100% | 0% | 0 | 2239 | 6921 | 51 |
+| 1.5B `llm_only` no GBNF | 59.8% | 55.1% | 39.2% | 27.8% | 100% | 0% | 0 | 2005 | 6246 | 56 |
+| 1.5B `llm_first` GBNF | 78.0% | 86.6% | 78.4% | 38.9% | 100% | 22.1% | 0 | 1951 | 5243 | 51 |
+| 1.5B `rule_first` GBNF | 97.6% | 92.1% | 100% | 94.4% | 18.1% | 2.4% | 4 | 1803 | 3748 | 39 |
+
+Simulator checks: `llm_only`, `llm_first`, `rule_first` all `ok=True`, 126 turns,
+0 violations. Forbidden fields accepted: 0 (grammar-off emitted 1 raw forbidden
+field, rejected by the validator). Throughput ~9–13 tok/s (vs ~16–19 tok/s for
+0.5B).
+
+**Verdict against the gates:** still FAIL `llm_only` (schema 78% vs >=98%,
+op 69% vs >=92%, cat 53% vs >=93%) and FAIL `rule_first` op (92.1% vs >=95%,
+equal to the rule baseline). Pass: tokens p95, 0 simulator violations, 0
+forbidden-field accepts, fallback overall 2.4% (3/23 = 13.0% of LLM calls).
+Latency p50 1.80 s / p95 3.75 s in `rule_first` (LLM-invoked rows) — p95
+above the 2 s target, p50 borderline; 1.5B is roughly 2x slower and ~3x the
+RAM of 0.5B.
+
+**What improved vs 0.5B (capacity does help, but with diminishing returns):**
+`llm_only` op 45.7% -> 69.3%, cat 28.4% -> 52.7%; `llm_first` op 63.8% -> 86.6%,
+cat 58.1% -> 78.4%; negation-tag accuracy in `llm_only` 0–12.5% -> 62.5%;
+`llm_first` fallback 28.3% -> 22.1% (Qwen3 comparison). `rule_first` now matches
+the rule baseline on op (92.1%) and improves category (97.3% -> 100%) and
+fields (91.7% -> 94.4%); it still rescues 3/5 `llm_rescue` cases and still
+turns several clarify/injection rows into wrong actions
+(`adv_unknown_op`, `adv_unknown_op2`, `adv_unknown_cat`,
+`adv_ambiguous_break`, `b_clar_03`), which cancels its gains on op accuracy.
+
+**Remaining failure modes at 1.5B (mostly fixable, not "model is dumb"):**
+- 22 of the 28 `llm_only` schema failures are the model filling unmentioned
+  numeric slots with `0` (`lookahead_min: 0`, `stop_duration_min: 0`,
+  `default_max_detour_min: 0`) instead of omitting them — the validator
+  correctly rejects `0` as out of range. Forgiving just those placeholders
+  would raise schema-valid to 82.7%, still far below 98%. Follow-up: allow the
+  grammar to emit `null`/omit for unmentioned optional numbers.
+- Category strictness: many misses are `restaurant` (allowed category) where
+  the suite expects `food` (the app expands `food` to restaurant/fast_food/
+  cafe). Lenient category scoring (food ~ restaurant ~ fast_food ~ cafe) gives
+  78.7% `llm_only` / 93.7% `llm_first` — still below 93% for `llm_only`.
+- Real semantic misses remain: dropped `max_detour_min` / `arrive_by_min`,
+  empty `precedences` on reorder requests, missing `prefer_staffed` /
+  `prefer_vegetarian` / `min_alternatives`, and wrong `preferences` keys.
+
+**Capacity decision (A/B/C):**
+- **B — strip down guardrails: NO.** Even 1.5B fails schema/op/category gates
+  in `llm_only` and introduces wrong actions on clarify/injection rows; the
+  validator, grammar, rule fallback, and planner gate stay mandatory.
+- **C — major architecture rethink: NO.** Safety invariants held (0 simulator
+  violations, 0 forbidden fields accepted) and the failures are concentrated
+  in schema-placeholder behavior and missing fields — addressable with
+  grammar/slot fixes and targeted rule fallback.
+- **A — continue current architecture with more safety/guards: YES.** Keep
+  `rule_first` with the rule parser as the default gate. 1.5B is a meaningful
+  step up from 0.5B in understanding (especially negation and op selection)
+  but not a drop-in replacement, and it costs ~1.9 GB RAM / 2–7 s per call on
+  laptop CPU. Next levers: grammar `null` slots for unmentioned numbers,
+  category normalization in the scorer/app, LoRA fine-tuning of a small model
+  (0.5B/0.6B) on synthetic utterance -> Query pairs, and only pursue larger
+  models if they can stay inside the phone latency/RAM budget.
+
+Raw reports (gitignored): `docs/results/parser_bench_qwen25_1.5b_{llm_only_grammar,llm_only_nogrammar,llm_first_grammar,rule_first_grammar}.json`.
 
 **Milestone B decision:** do not ship either ungated Qwen model as the parser
 gate; keep the deterministic rule parser as the default safety gate. Next

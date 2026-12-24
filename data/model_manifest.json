@@ -36,6 +36,21 @@
       "notes": "Compare against 0.5B only in non-thinking mode."
     },
     {
+      "id": "qwen2.5-1.5b-instruct-q4_k_m",
+      "display_name": "Qwen2.5-1.5B-Instruct (Q4_K_M)",
+      "role": "capacity_probe",
+      "license": "Apache-2.0",
+      "gated": false,
+      "status": "to_download",
+      "hf_repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+      "file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "approx_size_mb": 1100,
+      "prompt_mode": "chat",
+      "no_think": false,
+      "max_tokens": 80,
+      "notes": "Model-capacity probe: does 1.5B clear the gates the 0.5B model failed?"
+    },
+    {
       "id": "functiongemma-270m-q4_k_m",
       "display_name": "FunctionGemma 270M IT (Q4_K_M)",
       "role": "latency_floor_gated",
