@@ -31,7 +31,7 @@ changing the deterministic safety architecture:
    "remember max 8 min detour", "skip next stop") without bloating the prompt;
    keep `no_think` user-turn marker behavior.
 4. **Category scoring (opt-in only).** Add a helper
-   `normalize_category_for_scoring()` (e.g. `restaurant`/`fast_fast`/`cafe`
+   `normalize_category_for_scoring()` (e.g. `restaurant`/`fast_food`/`cafe`
    counted as `food` only when expected `food`) usable by callers, but do NOT
    change the default metric definitions in `evaluate_parser`; any new option
    must be opt-in and documented. Do not edit the dataset files.

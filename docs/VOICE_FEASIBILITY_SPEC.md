@@ -23,7 +23,7 @@ bed that produces numbers and a recommendation.
    - Generates or reuses ~40–60 short utterances covering our parser suite
      phrases (fuel, food, cafe, restroom, negation, multi-intent, numbers like
      "20 minutes", "5 minutes off the highway") — read from
-     `data/parser_breadth.json` / `data/parser_scenarios.json` (read-only).
+     `data/parser_breadth.json` / `data/scenarios.json` (read-only).
    - Synthesizes speech with Piper to WAV (if TTS works), optionally mixes
      synthetic highway noise at 1–2 SNR levels (simple RMS-based noise).
    - Runs Vosk on the WAVs and reports WER per clip + p50/p95 time-to-final-
